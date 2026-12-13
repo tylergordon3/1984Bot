@@ -309,6 +309,9 @@ test('hero autocomplete answers from the live command handler', async () => {
       { id: 13, name: 'Haze', player_selectable: true, disabled: false, in_development: false },
       { id: 14, name: 'Holliday', player_selectable: true, disabled: false, in_development: false },
       { id: 99, name: 'Unreleased', player_selectable: false, disabled: false, in_development: true },
+      // New heroes stay flagged in_development after release, like Violet.
+      { id: 86, name: 'Violet', player_selectable: true, disabled: false, in_development: true },
+      { id: 21, name: 'Kali', player_selectable: false, disabled: true, in_development: false },
     ];
     return new Response(JSON.stringify(heroes), { status: 200 });
   };
@@ -319,8 +322,11 @@ test('hero autocomplete answers from the live command handler', async () => {
       options: { getFocused: () => typed },
       respond: async (choices) => answers.push(choices.map((c) => c.name)),
     });
-  await Promise.all([ask('ha'), ask('HOL'), ask('')]);
-  assert.deepEqual(answers.sort(), [['Haze'], ['Haze', 'Holliday'], ['Holliday']].sort());
+  await Promise.all([ask('ha'), ask('HOL'), ask(''), ask('vio')]);
+  assert.deepEqual(
+    answers.sort(),
+    [['Haze'], ['Haze', 'Holliday', 'Violet'], ['Holliday'], ['Violet']].sort(),
+  );
   assert.ok(downloads <= 1, 'concurrent keystrokes share one download');
 });
 

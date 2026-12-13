@@ -210,7 +210,7 @@ export function clearAssetCache() {
 export async function heroes() {
   const all = await cachedAsset('heroes', '/v1/assets/heroes');
   return all
-    .filter((h) => h.player_selectable && !h.disabled && !h.in_development)
+    .filter((h) => h.player_selectable && !h.disabled)
     .map((h) => ({ id: h.id, name: h.name, image: h.images?.icon_image_small || null }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
