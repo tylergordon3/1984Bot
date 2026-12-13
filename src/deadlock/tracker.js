@@ -8,7 +8,7 @@ import { logger } from '../util/logger.js';
 import { MINUTE, HOUR } from '../util/time.js';
 import { displayName } from '../db/database.js';
 import { findTextChannel } from '../util/channels.js';
-import { matchHistory, heroMap, parseAccountId, steamProfiles, DeadlockApiError } from './api.js';
+import { matchHistory, heroes, heroMap, parseAccountId, steamProfiles, DeadlockApiError } from './api.js';
 import {
   listTracked,
   trackPlayer,
@@ -42,6 +42,11 @@ const lastRendered = new Map(); // board id → serialized embed
 export function startDeadlockTracker(client) {
   clientRef = client;
   seedAccounts().catch((err) => logger.warn(`Deadlock seeding failed: ${err.message}`));
+  // Warm the hero list so /deadlock builds autocomplete answers instantly,
+  // and so a problem reaching the API shows up in the log at boot.
+  heroes()
+    .then((list) => logger.info(`Deadlock: ${list.length} heroes loaded.`))
+    .catch((err) => logger.warn(`Deadlock: hero list failed to load: ${err.message}`));
   const first = setTimeout(() => tick(client), 15_000);
   const timer = setInterval(() => tick(client), TICK);
   logger.info(`Deadlock tracker on: ${listTracked().length} account(s) tracked.`);
@@ -109,7 +114,7 @@ async function pollDue(now, boardOpen) {
     try {
       history = await matchHistory(p.account_id);
     } catch (err) {
-      logger.debug(`Deadlock history for ${p.account_id} failed: ${err.message}`);
+      logger.warn(`Deadlock history for ${p.account_id} failed: ${err.message}`);
       if (err instanceof DeadlockApiError && /busy|back off/.test(err.message)) break;
       continue;
     }

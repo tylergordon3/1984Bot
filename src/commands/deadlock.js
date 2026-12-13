@@ -1,5 +1,6 @@
 import { EmbedBuilder, SlashCommandBuilder } from 'discord.js';
 import { displayName, rememberUser } from '../db/database.js';
+import { logger } from '../util/logger.js';
 import { addPeriodOption, getWindow, medal, formatDuration } from './_shared.js';
 import {
   resolveAccount,
@@ -94,7 +95,12 @@ const deadlock = {
 
   async autocomplete(interaction) {
     const typed = interaction.options.getFocused().toLowerCase();
-    const list = await heroes().catch(() => []);
+    let list = [];
+    try {
+      list = await heroes();
+    } catch (err) {
+      logger.warn(`Deadlock hero list for autocomplete failed: ${err.message}`);
+    }
     await interaction.respond(
       list
         .filter((h) => h.name.toLowerCase().includes(typed))
@@ -377,7 +383,13 @@ async function execGroup(interaction) {
 async function execBuilds(interaction) {
   await interaction.deferReply();
   const heroInput = interaction.options.getString('hero').trim();
-  const list = await heroes().catch(() => []);
+  let list;
+  try {
+    list = await heroes();
+  } catch (err) {
+    logger.warn(`Deadlock hero list for /deadlock builds failed: ${err.message}`);
+    return interaction.editReply(`Couldn't load the hero list from the Deadlock API (${err.message}).`);
+  }
   const hero =
     list.find((h) => String(h.id) === heroInput) ||
     list.find((h) => h.name.toLowerCase() === heroInput.toLowerCase()) ||

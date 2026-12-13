@@ -23,10 +23,17 @@ async function get(path, params = {}) {
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
   }
-  const res = await fetch(url, {
-    headers: { 'User-Agent': '1984Bot (Discord bot)', Accept: 'application/json' },
-    signal: AbortSignal.timeout(TIMEOUT),
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: { 'User-Agent': '1984Bot (Discord bot)', Accept: 'application/json' },
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+  } catch (err) {
+    // Node's fetch says only "fetch failed"; the useful part is the cause.
+    const cause = err.cause?.code || err.cause?.message || err.name;
+    throw new DeadlockApiError(`request to ${url.pathname} failed (${cause})`);
+  }
   if (res.status === 429 || res.status === 503 || res.status === 504) {
     const wait = Math.min(Number(res.headers.get('retry-after')) || 60, 3600);
     backoffUntil = Date.now() + wait * 1000;
