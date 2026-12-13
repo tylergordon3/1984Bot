@@ -94,19 +94,20 @@ const deadlock = {
     ),
 
   async autocomplete(interaction) {
-    const typed = interaction.options.getFocused().toLowerCase();
+    const typed = interaction.options.getFocused().trim().toLowerCase();
     let list = [];
     try {
-      list = await heroes();
+      // Discord drops an autocomplete answer after 3 seconds; never wait that long.
+      list = await Promise.race([
+        heroes(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('hero list still loading')), 2500)
+        ),
+      ]);
     } catch (err) {
       logger.warn(`Deadlock hero list for autocomplete failed: ${err.message}`);
     }
-    await interaction.respond(
-      list
-        .filter((h) => h.name.toLowerCase().includes(typed))
-        .slice(0, 25)
-        .map((h) => ({ name: h.name, value: String(h.id) }))
-    );
+    await interaction.respond(heroChoices(list, typed));
   },
 
   async execute(interaction) {
@@ -119,6 +120,15 @@ const deadlock = {
     return execBuilds(interaction);
   },
 };
+
+/** Autocomplete choices: names starting with the text first, then containing it. */
+export function heroChoices(list, typed) {
+  const starts = list.filter((h) => h.name.toLowerCase().startsWith(typed));
+  const contains = list.filter(
+    (h) => !h.name.toLowerCase().startsWith(typed) && h.name.toLowerCase().includes(typed)
+  );
+  return [...starts, ...contains].slice(0, 25).map((h) => ({ name: h.name, value: String(h.id) }));
+}
 
 // ── track / untrack / list ───────────────────────────────────────────────
 

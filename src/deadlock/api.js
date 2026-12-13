@@ -138,19 +138,42 @@ export async function searchBuilds({ heroId, search, sortBy = 'weekly_favorites'
 
 // ── Static assets (cached) ───────────────────────────────────────────────
 
-const assetCache = new Map();
+const assetCache = new Map(); // key → { at, value }
+const inflight = new Map(); // key → promise, so concurrent callers share one download
 
+function refreshAsset(key, path) {
+  if (!inflight.has(key)) {
+    inflight.set(
+      key,
+      get(path)
+        .then((value) => {
+          assetCache.set(key, { at: Date.now(), value });
+          return value;
+        })
+        .finally(() => inflight.delete(key))
+    );
+  }
+  return inflight.get(key);
+}
+
+/**
+ * A cached asset list. Once loaded it is always answered from memory: an
+ * expired copy is served while a fresh one downloads in the background, so
+ * autocomplete never waits on the network after the first load.
+ */
 async function cachedAsset(key, path) {
   const hit = assetCache.get(key);
-  if (hit && Date.now() - hit.at < ASSET_TTL) return hit.value;
-  try {
-    const value = await get(path);
-    assetCache.set(key, { at: Date.now(), value });
-    return value;
-  } catch (err) {
-    if (hit) return hit.value; // stale beats nothing
-    throw err;
+  if (hit) {
+    if (Date.now() - hit.at >= ASSET_TTL) refreshAsset(key, path).catch(() => {});
+    return hit.value;
   }
+  return refreshAsset(key, path);
+}
+
+/** Forget cached assets (tests). */
+export function clearAssetCache() {
+  assetCache.clear();
+  inflight.clear();
 }
 
 /** Playable heroes as [{ id, name, image }], sorted by name. */

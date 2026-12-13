@@ -2,7 +2,7 @@ import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ChannelType, Collection } from 'discord.js';
 import { getDb } from '../src/db/database.js';
-import { parseAccountId, toSteam64 } from '../src/deadlock/api.js';
+import { parseAccountId, toSteam64, clearAssetCache } from '../src/deadlock/api.js';
 import {
   isWin,
   summarize,
@@ -24,7 +24,10 @@ import {
 import { updateBoard } from '../src/deadlock/tracker.js';
 import { freshDb, seedGame, MINUTE, HOUR } from './helpers.js';
 
-beforeEach(() => freshDb());
+beforeEach(() => {
+  freshDb();
+  clearAssetCache();
+});
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 
@@ -282,4 +285,38 @@ test('/deadlock track takes a comma-separated list', async () => {
   assert.equal(getTracked(475802620).user_id, null, 'a member is never attached to a batch');
   assert.match(reply.content, /Now tracking account 475802620, account 342598421/);
   assert.match(reply.content, /Already tracked .*\*\*old\*\*/);
+});
+
+test('hero autocomplete puts prefix matches first and stays under 25', async () => {
+  const { heroChoices } = await import('../src/commands/deadlock.js');
+  const list = ['Haze', 'Holliday', 'Mirage', 'Shiv', 'Grey Talon'].map((name, id) => ({ id, name }));
+  assert.deepEqual(heroChoices(list, 'h').map((c) => c.name), ['Haze', 'Holliday', 'Shiv']);
+  assert.deepEqual(heroChoices(list, 'ta').map((c) => c.name), ['Grey Talon']);
+  assert.equal(heroChoices(list, 'ha')[0].value, '0');
+  const many = Array.from({ length: 40 }, (_, i) => ({ id: i, name: `Hero ${i}` }));
+  assert.equal(heroChoices(many, '').length, 25);
+});
+
+test('hero autocomplete answers from the live command handler', async () => {
+  realFetch = globalThis.fetch;
+  let downloads = 0;
+  globalThis.fetch = async () => {
+    downloads++;
+    const heroes = [
+      { id: 13, name: 'Haze', player_selectable: true, disabled: false, in_development: false },
+      { id: 14, name: 'Holliday', player_selectable: true, disabled: false, in_development: false },
+      { id: 99, name: 'Unreleased', player_selectable: false, disabled: false, in_development: true },
+    ];
+    return new Response(JSON.stringify(heroes), { status: 200 });
+  };
+  const { default: [deadlock] } = await import('../src/commands/deadlock.js');
+  const answers = [];
+  const ask = (typed) =>
+    deadlock.autocomplete({
+      options: { getFocused: () => typed },
+      respond: async (choices) => answers.push(choices.map((c) => c.name)),
+    });
+  await Promise.all([ask('ha'), ask('HOL'), ask('')]);
+  assert.deepEqual(answers.sort(), [['Haze'], ['Haze', 'Holliday'], ['Holliday']].sort());
+  assert.ok(downloads <= 1, 'concurrent keystrokes share one download');
 });
