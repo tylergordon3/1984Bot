@@ -20,6 +20,7 @@ import {
   lastSeenByUser,
 } from '../stats/queries.js';
 import { currentStreaks } from '../stats/streaks.js';
+import { deadlockDigestField } from '../deadlock/digest.js';
 import { baseEmbed, medal, renderHeatmap, hourLabel } from '../commands/_shared.js';
 
 // How many of the top voice users get the (relatively expensive) interval
@@ -266,6 +267,11 @@ export function buildDigest(window, title = '👁️ Ministry Report', { guild =
   }
   if (notes.length > 0) {
     embed.addFields({ name: '📁 Of note', value: notes.join('\n'), inline: false });
+  }
+
+  if (config.deadlockEnabled) {
+    const deadlock = deadlockDigestField(window, previousWindow(window), trend);
+    if (deadlock) embed.addFields(deadlock);
   }
 
   const missing = missingPersons(guild, config.digestMissingDays);

@@ -191,6 +191,12 @@ export async function heroMap() {
   return new Map(all.map((h) => [h.id, { name: h.name, image: h.images?.icon_image_small || null }]));
 }
 
+/** Hero name from the already-loaded list, for code that can't wait (the digest). */
+export function cachedHeroName(id) {
+  const all = assetCache.get('heroes')?.value;
+  return all?.find((h) => h.id === id)?.name || null;
+}
+
 /** Map of shop item id → name. */
 export async function itemNames() {
   const items = await cachedAsset('items', '/v1/assets/items/by-type/upgrade');

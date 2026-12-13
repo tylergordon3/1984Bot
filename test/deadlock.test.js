@@ -22,7 +22,7 @@ import {
   membersInGame,
 } from '../src/deadlock/store.js';
 import { updateBoard } from '../src/deadlock/tracker.js';
-import { freshDb, seedGame, MINUTE, HOUR } from './helpers.js';
+import { freshDb, seedGame, fieldOf, MINUTE, HOUR } from './helpers.js';
 
 beforeEach(() => {
   freshDb();
@@ -319,4 +319,59 @@ test('hero autocomplete answers from the live command handler', async () => {
   await Promise.all([ask('ha'), ask('HOL'), ask('')]);
   assert.deepEqual(answers.sort(), [['Haze'], ['Haze', 'Holliday'], ['Holliday']].sort());
   assert.ok(downloads <= 1, 'concurrent keystrokes share one download');
+});
+
+// ── digest section ───────────────────────────────────────────────────────
+
+test('the weekly digest gets a Deadlock section from stored matches', async () => {
+  const { buildDigest } = await import('../src/digest/report.js');
+  const { resolvePeriod } = await import('../src/util/time.js');
+  const { recordMatch } = await import('../src/deadlock/store.js');
+  const now = Date.now();
+  const ago = (h) => Math.floor((now - h * HOUR) / 1000);
+  trackPlayer({ accountId: 1, userId: 'gord', steamName: 'gourd', addedBy: 't' });
+  trackPlayer({ accountId: 2, steamName: 'Botryx', addedBy: 't' });
+  seedGame({ user: 'gord', game: 'Deadlock', started: now - 5 * HOUR, ended: now - HOUR });
+
+  // A party win, a party loss, and Botryx solo three times; one match last week.
+  const play = (match, account, won, h, k = 5, hero = 13) =>
+    recordMatch(entry({ match, account, won, at: ago(h), k, hero }), null);
+  play(10, 1, true, 4, 20); play(10, 2, true, 4);
+  play(11, 1, false, 3); play(11, 2, false, 3);
+  play(12, 2, true, 2, 9, 7); play(13, 2, true, 1, 9, 7); play(14, 2, false, 1.5, 9, 7);
+  play(5, 1, true, 24 * 9);
+
+  const field = fieldOf(buildDigest(resolvePeriod('week')), '🔫 Deadlock');
+  assert.ok(field, 'section present');
+  assert.match(field.value, /\*\*5\*\* matches \(▲ 400%\) · \*\*3W–2L\*\* \(60%\)/);
+  assert.match(field.value, /🥇 \*\*Botryx\*\* — 5 games · 3W–2L/);
+  assert.match(field.value, /🥈 \*\*gord\*\* — 2 games · 1W–1L/);
+  assert.match(field.value, /🎯 Sharpest: \*\*Botryx\*\*/);
+  assert.match(field.value, /💥 Best game: \*\*gord\*\* on .*, 20\/2\/10 \(won\)/);
+});
+
+test('no tracked matches, no Deadlock section', async () => {
+  const { buildDigest } = await import('../src/digest/report.js');
+  const { resolvePeriod } = await import('../src/util/time.js');
+  seedGame({ user: 'gord', game: 'Tetris', started: Date.now() - 2 * HOUR, ended: Date.now() - HOUR });
+  assert.equal(fieldOf(buildDigest(resolvePeriod('week')), '🔫 Deadlock'), undefined);
+});
+
+test('an account with nothing stored backfills two weeks without opening a board', async () => {
+  stubApi();
+  const { guild, sent } = fakeGuild();
+  trackPlayer({ accountId: 1, steamName: 'gourd', addedBy: 'test' });
+  getDb().prepare('UPDATE deadlock_players SET last_match_id = 100').run(); // baselined earlier
+  histories = {
+    1: [
+      entry({ match: 100, account: 1, at: nowSec() - 2 * 24 * 3600 }),
+      entry({ match: 90, account: 1, at: nowSec() - 10 * 24 * 3600 }),
+      entry({ match: 80, account: 1, at: nowSec() - 20 * 24 * 3600 }),
+    ],
+  };
+  await updateBoard(guild);
+  const stored = getDb().prepare('SELECT match_id, board_id FROM deadlock_matches ORDER BY match_id').all();
+  assert.deepEqual(stored, [{ match_id: 90, board_id: null }, { match_id: 100, board_id: null }]);
+  assert.equal(sent.length, 0);
+  assert.equal(openBoard(), null);
 });

@@ -5,7 +5,7 @@
 import { ActivityType, EmbedBuilder } from 'discord.js';
 import { config } from '../config.js';
 import { logger } from '../util/logger.js';
-import { MINUTE, HOUR } from '../util/time.js';
+import { MINUTE, HOUR, DAY } from '../util/time.js';
 import { displayName } from '../db/database.js';
 import { findTextChannel } from '../util/channels.js';
 import { matchHistory, heroes, heroMap, parseAccountId, steamProfiles, DeadlockApiError } from './api.js';
@@ -14,6 +14,7 @@ import {
   trackPlayer,
   setPolled,
   recordMatch,
+  hasMatches,
   matchesForBoard,
   openBoard,
   createBoard,
@@ -33,6 +34,8 @@ const POLLS_PER_TICK = 4;
 const IDLE_CLOSE = 45 * MINUTE;
 // A match first seen this long after it ended is backlog, not news.
 const MAX_REPORT_AGE = 6 * HOUR;
+// How far back an account's matches are recorded when we have none of them.
+const BACKFILL = 14 * DAY;
 
 let running = false;
 let kickTimer = null;
@@ -97,7 +100,12 @@ async function tick(client) {
   }
 }
 
-/** Poll whichever accounts are due; return history entries not seen before. */
+/**
+ * Poll whichever accounts are due. Returns history entries not seen before,
+ * split into `fresh` (recent enough to be board news) and `stale` (recorded
+ * for the statistics only). An account with nothing stored yet also gets its
+ * last BACKFILL of matches as stale, so weekly figures start out complete.
+ */
 async function pollDue(now, boardOpen) {
   const recent = membersRecentlyInGame(now - IDLE_CLOSE);
   const due = listTracked()
@@ -108,7 +116,9 @@ async function pollDue(now, boardOpen) {
     .sort((a, b) => (a.last_polled_at || 0) - (b.last_polled_at || 0))
     .slice(0, POLLS_PER_TICK);
 
+  const nowSec = now / 1000;
   const fresh = [];
+  const stale = [];
   for (const p of due) {
     let history;
     try {
@@ -118,27 +128,32 @@ async function pollDue(now, boardOpen) {
       if (err instanceof DeadlockApiError && /busy|back off/.test(err.message)) break;
       continue;
     }
-    const newest = history[0]?.match_id ?? 0;
-    if (p.last_match_id == null) {
-      // First poll: everything so far is history, not news.
-      setPolled(p.account_id, newest);
-      continue;
-    }
-    const nowSec = now / 1000;
+    const backfill = !hasMatches(p.account_id);
+    // NULL baseline (first poll): nothing counts as new, everything is history.
+    const seen = p.last_match_id ?? Infinity;
     for (const e of history) {
-      if (e.match_id <= p.last_match_id) break;
-      if (nowSec - (e.start_time + e.match_duration_s) <= MAX_REPORT_AGE / 1000) fresh.push(e);
+      if (e.match_id > seen) {
+        const ended = e.start_time + e.match_duration_s;
+        (nowSec - ended <= MAX_REPORT_AGE / 1000 ? fresh : stale).push(e);
+        continue;
+      }
+      if (!backfill || e.start_time < nowSec - BACKFILL / 1000) break;
+      stale.push(e);
     }
-    setPolled(p.account_id, newest > p.last_match_id ? newest : null);
+    const newest = history[0]?.match_id ?? 0;
+    setPolled(p.account_id, p.last_match_id == null || newest > p.last_match_id ? newest : null);
   }
-  return fresh;
+  return { fresh, stale };
 }
 
 /** One pass: poll, record, open/close and redraw the board. Exported for tests. */
 export async function updateBoard(guild) {
   const now = Date.now();
   let board = openBoard();
-  const fresh = await pollDue(now, Boolean(board));
+  const { fresh, stale } = await pollDue(now, Boolean(board));
+  // Old news: kept for /digest and stats, but it doesn't open or join a board.
+  const backfilled = stale.filter((e) => recordMatch(e, null)).length;
+  if (backfilled) logger.info(`Deadlock: ${backfilled} older match result(s) recorded.`);
   const inGame = membersInGame();
   const active = inGame.length > 0 || fresh.length > 0;
 

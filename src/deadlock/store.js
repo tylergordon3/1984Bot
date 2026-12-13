@@ -79,6 +79,21 @@ export function recordMatch(entry, boardId) {
   );
 }
 
+export function hasMatches(accountId) {
+  return Boolean(getDb().prepare('SELECT 1 FROM deadlock_matches WHERE account_id = ? LIMIT 1').get(accountId));
+}
+
+/** Every stored row that started in [sinceSec, untilSec), with its player. */
+export function matchesBetween(sinceSec, untilSec) {
+  return getDb()
+    .prepare(
+      `SELECT m.*, p.user_id, p.steam_name FROM deadlock_matches m
+       LEFT JOIN deadlock_players p ON p.account_id = m.account_id
+       WHERE m.start_time >= ? AND m.start_time < ? ORDER BY m.start_time`
+    )
+    .all(sinceSec, untilSec);
+}
+
 /** Board rows joined to the player they belong to, oldest match first. */
 export function matchesForBoard(boardId) {
   return getDb()
