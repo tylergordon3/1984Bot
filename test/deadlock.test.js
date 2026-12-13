@@ -260,3 +260,26 @@ test('tracking twice updates instead of duplicating', () => {
   assert.equal(getTracked(5).user_id, 'u');
   assert.equal(getTracked(5).steam_name, 'a');
 });
+
+test('/deadlock track takes a comma-separated list', async () => {
+  stubApi(); // Steam profile lookups come back empty: names stay unknown
+  histories = {};
+  const { default: [deadlock] } = await import('../src/commands/deadlock.js');
+  trackPlayer({ accountId: 70000, steamName: 'old', addedBy: 't' });
+  let reply;
+  const interaction = {
+    user: { id: 'me' },
+    options: {
+      getSubcommand: () => 'track',
+      getString: () => '475802620, 342598421 ,70000,',
+      getUser: () => ({ id: 'someone', username: 'someone' }),
+    },
+    deferReply: async () => {},
+    editReply: async (r) => { reply = r; },
+  };
+  await deadlock.execute(interaction);
+  assert.deepEqual(listTracked().map((p) => p.account_id).sort((a, b) => a - b), [70000, 342598421, 475802620]);
+  assert.equal(getTracked(475802620).user_id, null, 'a member is never attached to a batch');
+  assert.match(reply.content, /Now tracking account 475802620, account 342598421/);
+  assert.match(reply.content, /Already tracked .*\*\*old\*\*/);
+});

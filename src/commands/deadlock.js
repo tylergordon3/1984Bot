@@ -37,11 +37,11 @@ const deadlock = {
         .addStringOption((o) =>
           o
             .setName('profile')
-            .setDescription('Steam profile URL, SteamID, or Steam name')
+            .setDescription('Steam profile URL, SteamID or Steam name; separate several with commas')
             .setRequired(true)
         )
         .addUserOption((o) =>
-          o.setName('user').setDescription('The Discord member this account belongs to')
+          o.setName('user').setDescription('The Discord member this account belongs to (one profile only)')
         )
     )
     .addSubcommand((sub) =>
@@ -118,29 +118,49 @@ const deadlock = {
 
 async function execTrack(interaction) {
   await interaction.deferReply();
-  const query = interaction.options.getString('profile').trim();
-  const user = interaction.options.getUser('user');
-  const account = await resolveAccount(query).catch(() => null);
-  if (!account) {
-    return interaction.editReply(
-      `Couldn't find a Deadlock player for **${query}**. A Steam profile URL or SteamID always works.`
+  const queries = interaction.options
+    .getString('profile')
+    .split(',')
+    .map((q) => q.trim())
+    .filter(Boolean);
+  // A Discord member only makes sense for a single account.
+  const user = queries.length === 1 ? interaction.options.getUser('user') : null;
+  if (user) rememberUser(user.id, user.username);
+
+  const added = [];
+  const already = [];
+  const missing = [];
+  for (const query of queries.slice(0, 25)) {
+    const account = await resolveAccount(query).catch(() => null);
+    if (!account) {
+      missing.push(query);
+      continue;
+    }
+    const isNew = trackPlayer({
+      accountId: account.accountId,
+      userId: user?.id || null,
+      steamName: account.name,
+      addedBy: interaction.user.id,
+    });
+    const name = account.name || getTracked(account.accountId)?.steam_name;
+    const who = (name ? `**${name}**` : `account ${account.accountId}`) +
+      (user ? ` (<@${user.id}>)` : '');
+    (isNew ? added : already).push(who);
+  }
+
+  const lines = [];
+  if (added.length) {
+    lines.push(`👁️ Now tracking ${added.join(', ')}. Their matches will appear on the live board.`);
+  }
+  if (already.length) lines.push(`Already tracked (details updated): ${already.join(', ')}.`);
+  if (missing.length) {
+    lines.push(
+      `Couldn't find a Deadlock player for ${missing.map((q) => `**${q}**`).join(', ')}. ` +
+        'A Steam profile URL or SteamID always works.'
     );
   }
-  if (user) rememberUser(user.id, user.username);
-  const isNew = trackPlayer({
-    accountId: account.accountId,
-    userId: user?.id || null,
-    steamName: account.name,
-    addedBy: interaction.user.id,
-  });
-  const who = account.name ? `**${account.name}**` : `account ${account.accountId}`;
-  const owner = user ? ` (<@${user.id}>)` : '';
-  return interaction.editReply({
-    content: isNew
-      ? `👁️ Now tracking ${who}${owner}. Their matches will appear on the live board.`
-      : `👁️ ${who}${owner} was already tracked; details updated.`,
-    allowedMentions: { parse: [] },
-  });
+  if (queries.length > 25) lines.push(`Only the first 25 were processed.`);
+  return interaction.editReply({ content: lines.join('\n'), allowedMentions: { parse: [] } });
 }
 
 /** A tracked row matching an id, URL or (case-insensitive) Steam name. */
