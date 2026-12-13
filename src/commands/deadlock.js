@@ -8,6 +8,7 @@ import {
   matchHistory,
   playerRank,
   searchBuilds,
+  playerBadges,
   heroes,
   heroMap,
   itemNames,
@@ -23,6 +24,8 @@ import {
   souls,
   rankName,
   modeLabel,
+  rankBuilds,
+  categoryName,
 } from '../deadlock/format.js';
 
 const profileUrl = (accountId) => `https://statlocker.gg/profile/${accountId}`;
@@ -84,8 +87,9 @@ const deadlock = {
         .addStringOption((o) =>
           o
             .setName('sort')
-            .setDescription('Ranking (default: popular this week)')
+            .setDescription('Ranking (default: recommended)')
             .addChoices(
+              { name: 'Recommended (author rank, recently updated, well kept)', value: 'recommended' },
               { name: 'Popular this week', value: 'weekly_favorites' },
               { name: 'Most favorited ever', value: 'favorites' },
               { name: 'Recently updated', value: 'updated_at' }
@@ -406,18 +410,50 @@ async function execBuilds(interaction) {
     list.find((h) => h.name.toLowerCase().includes(heroInput.toLowerCase()));
   if (!hero) return interaction.editReply(`No hero called **${heroInput}**.`);
 
-  const sortBy = interaction.options.getString('sort') || 'weekly_favorites';
+  const sortBy = interaction.options.getString('sort') || 'recommended';
   const search = interaction.options.getString('search')?.trim() || undefined;
-  const [builds, items] = await Promise.all([
-    searchBuilds({ heroId: hero.id, search, sortBy, limit: 5 }),
-    itemNames().catch(() => new Map()),
-  ]).catch(() => [null]);
-  if (!builds) return interaction.editReply('The Deadlock API is not answering right now. Try again in a bit.');
-  if (builds.length === 0) {
+  let ranked;
+  let tiers;
+  let items;
+  try {
+    let pool;
+    if (sortBy === 'recommended') {
+      // Three views of the same hero: all-time favorites (skews old), the
+      // most-edited builds (actively maintained guides) and the freshest
+      // updates. rankBuilds weighs author rank, age and standing across them.
+      const [all, maintained, recent] = await Promise.all([
+        searchBuilds({ heroId: hero.id, search, sortBy: 'favorites', limit: 50 }),
+        searchBuilds({ heroId: hero.id, search, sortBy: 'version', limit: 50 }),
+        searchBuilds({ heroId: hero.id, search, sortBy: 'updated_at', limit: 100 }),
+      ]);
+      pool = [...maintained, ...recent, ...all];
+    } else {
+      pool = await searchBuilds({ heroId: hero.id, search, sortBy, limit: 5 });
+    }
+    const [badges, rankList, itemMap] = await Promise.all([
+      playerBadges(pool.map((b) => b.hero_build.author_account_id)).catch(() => new Map()),
+      rankTiers().catch(() => []),
+      itemNames().catch(() => new Map()),
+    ]);
+    tiers = rankList;
+    items = itemMap;
+    ranked = rankBuilds(pool, badges);
+    if (sortBy !== 'recommended') {
+      // Keep the API's own order for the explicit sorts; rankBuilds only annotates.
+      const order = new Map(pool.map((b, i) => [b.hero_build.hero_build_id, i]));
+      ranked.sort((a, b) => order.get(a.build.hero_build.hero_build_id) - order.get(b.build.hero_build.hero_build_id));
+    }
+    ranked = ranked.slice(0, 5);
+  } catch (err) {
+    logger.warn(`/deadlock builds failed: ${err.message}`);
+    return interaction.editReply('The Deadlock API is not answering right now. Try again in a bit.');
+  }
+  if (ranked.length === 0) {
     return interaction.editReply(`No builds for **${hero.name}**${search ? ` matching "${search}"` : ''}.`);
   }
 
   const sortLabel = {
+    recommended: 'recommended',
     weekly_favorites: 'popular this week',
     favorites: 'most favorited ever',
     updated_at: 'recently updated',
@@ -425,27 +461,33 @@ async function execBuilds(interaction) {
   const embed = new EmbedBuilder()
     .setColor(DEADLOCK_COLOR)
     .setTitle(`🛠️ ${hero.name} builds: ${sortLabel}`)
-    .setFooter({ text: 'Data: deadlock-api.com' });
+    .setFooter({
+      text:
+        (sortBy === 'recommended'
+          ? 'Ranked by author rank, how recently updated, and favorites or upkeep · '
+          : '') + 'Data: deadlock-api.com',
+    });
   if (hero.image) embed.setThumbnail(hero.image);
 
-  builds.forEach((b, i) => {
-    const hb = b.hero_build;
-    const favs = b.num_weekly_favorites ?? b.num_favorites;
+  ranked.forEach((r, i) => {
+    const hb = r.build.hero_build;
+    const author = rankName(r.badge, tiers);
     embed.addFields({
       name: `${i + 1}. ${hb.name || 'Untitled'}`.slice(0, 256),
       value:
-        `ID \`${hb.hero_build_id}\`` +
-        (favs != null ? ` · ★ ${favs.toLocaleString()}${b.num_weekly_favorites != null ? ' this week' : ''}` : '') +
+        `ID \`${hb.hero_build_id}\` · by ${author ? `a **${author}** player` : 'an unranked player'}` +
+        (r.favorites ? ` · ★ ${r.favorites.toLocaleString()}` : '') +
+        (r.versions >= 10 ? ` · ${r.versions.toLocaleString()} edits` : '') +
         ` · updated <t:${hb.last_updated_timestamp}:R>`,
     });
   });
 
   // Item list for the top build, one line per category.
-  const top = builds[0].hero_build;
+  const top = ranked[0].build.hero_build;
   const lines = (top.details?.mod_categories || [])
     .map((c) => {
       const names = c.mods.map((m) => items.get(m.ability_id)).filter(Boolean);
-      return names.length ? `**${c.name || 'Items'}**: ${names.join(', ')}` : null;
+      return names.length ? `**${categoryName(c.name)}**: ${names.join(', ')}` : null;
     })
     .filter(Boolean);
   if (lines.length) {

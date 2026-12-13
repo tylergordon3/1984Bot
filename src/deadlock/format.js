@@ -203,3 +203,65 @@ export function boardEmbed({ inGame, matches, heroName, playerName, openedAt, cl
     timestamp: new Date(openedAt).toISOString(),
   };
 }
+
+// ── Build recommendations ────────────────────────────────────────────────
+
+export const BUILD_WEIGHTS = { rank: 3, recency: 3, established: 2 };
+// Recency halves every this many days since the build's last update.
+export const RECENCY_HALF_LIFE_DAYS = 30;
+// Fewer edits than this and no favorites: a one-off save, not a guide.
+const MIN_VERSIONS = 3;
+const TOP_TIER = 11; // Eternus
+
+/**
+ * Rank community builds for a recommendation.
+ *   - author rank: the author's current ranked tier
+ *   - recency: halves every RECENCY_HALF_LIFE_DAYS since the last update
+ *   - established: favorites or edit count, whichever is stronger. The API
+ *     counts favorites per build version, so a build edited recently shows
+ *     none; heavily maintained builds still stand out by edit count.
+ * One-off saves and favorite-less copies of other builds are dropped.
+ *   builds: API build rows (hero_build + num_favorites)
+ *   badges: Map author account id → rank badge (0 = unranked/unknown)
+ * Returns { build, score, badge, ageDays, favorites, versions }, best first.
+ */
+export function rankBuilds(builds, badges, nowSec = Date.now() / 1000) {
+  const seen = new Set();
+  const favorites = (b) => b.num_favorites ?? b.num_weekly_favorites ?? 0;
+  const unique = builds.filter((b) => {
+    const hb = b.hero_build;
+    if (seen.has(hb.hero_build_id)) return false;
+    seen.add(hb.hero_build_id);
+    if (favorites(b) > 0) return true;
+    return (hb.version || 0) >= MIN_VERSIONS && !hb.origin_build_id;
+  });
+  const logNorm = (n, max) => Math.log10(1 + n) / Math.log10(1 + Math.max(1, max));
+  const maxFav = Math.max(0, ...unique.map(favorites));
+  const maxVer = Math.max(0, ...unique.map((b) => b.hero_build.version || 0));
+  return unique
+    .map((build) => {
+      const hb = build.hero_build;
+      const badge = badges.get(hb.author_account_id) || 0;
+      const ageDays = Math.max(0, (nowSec - hb.last_updated_timestamp) / 86400);
+      const established = Math.max(logNorm(favorites(build), maxFav), logNorm(hb.version || 0, maxVer));
+      const score =
+        (Math.min(Math.floor(badge / 10), TOP_TIER) / TOP_TIER) * BUILD_WEIGHTS.rank +
+        BUILD_WEIGHTS.recency * 0.5 ** (ageDays / RECENCY_HALF_LIFE_DAYS) +
+        established * BUILD_WEIGHTS.established;
+      return { build, badge, ageDays, favorites: favorites(build), versions: hb.version || 0, score };
+    })
+    .sort((a, b) => b.score - a.score || a.ageDays - b.ageDays);
+}
+
+/** "#Citadel_HeroBuilds_EarlyGame" → "Early game"; ordinary names pass through. */
+export function categoryName(name) {
+  const raw = String(name || '').trim();
+  if (!raw.startsWith('#')) return raw || 'Items';
+  const words = raw
+    .replace(/^#(Citadel_)?(HeroBuilds_)?/i, '')
+    .replace(/_/g, ' ')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : 'Items';
+}

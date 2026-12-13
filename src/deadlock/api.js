@@ -124,7 +124,13 @@ export async function playerRank(accountId) {
 
 // ── Builds ───────────────────────────────────────────────────────────────
 
-export async function searchBuilds({ heroId, search, sortBy = 'weekly_favorites', limit = 5 }) {
+export async function searchBuilds({
+  heroId,
+  search,
+  sortBy = 'favorites',
+  limit = 5,
+  updatedSince,
+}) {
   return get('/v1/builds', {
     hero_id: heroId,
     search_name: search,
@@ -132,8 +138,31 @@ export async function searchBuilds({ heroId, search, sortBy = 'weekly_favorites'
     sort_direction: 'desc',
     only_latest: 'true',
     language: 0, // English
+    min_unix_timestamp: updatedSince,
     limit,
   });
+}
+
+const RANK_TTL = 6 * HOUR;
+const rankCache = new Map(); // account id → { at, badge }
+
+/**
+ * Current rank badge for many accounts (0 = unranked or unknown), batched
+ * 100 at a time and cached for a few hours. Protected accounts come back 0.
+ */
+export async function playerBadges(accountIds) {
+  const now = Date.now();
+  const wanted = [...new Set(accountIds)].filter((id) => {
+    const hit = rankCache.get(id);
+    return !hit || now - hit.at > RANK_TTL;
+  });
+  for (let i = 0; i < wanted.length; i += 100) {
+    const chunk = wanted.slice(i, i + 100);
+    const rows = await get('/v1/players/rank', { account_ids: chunk.join(',') });
+    const got = new Map(rows.map((r) => [r.account_id, r.badge || 0]));
+    for (const id of chunk) rankCache.set(id, { at: now, badge: got.get(id) || 0 });
+  }
+  return new Map(accountIds.map((id) => [id, rankCache.get(id)?.badge || 0]));
 }
 
 // ── Static assets (cached) ───────────────────────────────────────────────
@@ -174,6 +203,7 @@ async function cachedAsset(key, path) {
 export function clearAssetCache() {
   assetCache.clear();
   inflight.clear();
+  rankCache.clear();
 }
 
 /** Playable heroes as [{ id, name, image }], sorted by name. */

@@ -12,6 +12,9 @@ import {
   rankName,
   souls,
   clock,
+  rankBuilds,
+  BUILD_WEIGHTS,
+  categoryName,
 } from '../src/deadlock/format.js';
 import {
   trackPlayer,
@@ -374,4 +377,76 @@ test('an account with nothing stored backfills two weeks without opening a board
   assert.deepEqual(stored, [{ match_id: 90, board_id: null }, { match_id: 100, board_id: null }]);
   assert.equal(sent.length, 0);
   assert.equal(openBoard(), null);
+});
+
+// ── build recommendations ────────────────────────────────────────────────
+
+const NOW = 2_000_000_000;
+const DAY_S = 86400;
+const build = (id, author, ageDays, favs, version = 10, origin = 0) => ({
+  hero_build: {
+    hero_build_id: id,
+    author_account_id: author,
+    last_updated_timestamp: NOW - ageDays * DAY_S,
+    version,
+    origin_build_id: origin,
+  },
+  num_favorites: favs,
+});
+
+test('builds by higher-ranked authors come first', () => {
+  const badges = new Map([[1, 0], [2, 115]]); // unranked vs Eternus 5
+  const ranked = rankBuilds([build('a', 1, 1, 100), build('b', 2, 1, 100)], badges, NOW);
+  assert.deepEqual(ranked.map((r) => r.build.hero_build.hero_build_id), ['b', 'a']);
+  assert.equal(ranked[0].badge, 115);
+});
+
+test('with equal authors, the more recently updated build wins', () => {
+  const badges = new Map([[1, 70]]);
+  const ranked = rankBuilds([build('old', 1, 90, 100), build('new', 1, 2, 100)], badges, NOW);
+  assert.deepEqual(ranked.map((r) => r.build.hero_build.hero_build_id), ['new', 'old']);
+});
+
+test('recency halves every 30 days, by date not patch', () => {
+  const badges = new Map();
+  // Alone in the pool, a build is its own maximum: "established" is full.
+  const [fresh] = rankBuilds([build('x', 1, 0, 0)], badges, NOW);
+  const [month] = rankBuilds([build('x', 1, 30, 0)], badges, NOW);
+  assert.ok(Math.abs(fresh.score - (BUILD_WEIGHTS.recency + BUILD_WEIGHTS.established)) < 1e-9);
+  assert.ok(Math.abs(fresh.score - month.score - BUILD_WEIGHTS.recency / 2) < 1e-9);
+  const twoWeeks = month;
+  assert.equal(Math.round(twoWeeks.ageDays), 30);
+});
+
+test('a high rank outweighs a modestly newer update; duplicates collapse', () => {
+  const badges = new Map([[1, 110], [2, 20]]); // Eternus vs Initiate-ish
+  const ranked = rankBuilds(
+    [build('pro', 1, 10, 50), build('fresh', 2, 0, 50), build('pro', 1, 10, 50)],
+    badges,
+    NOW
+  );
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].build.hero_build.hero_build_id, 'pro');
+});
+
+test('client-token category names read as words', () => {
+  assert.equal(categoryName('#Citadel_HeroBuilds_EarlyGame'), 'Early game');
+  assert.equal(categoryName('#Citadel_HeroBuilds_MidGame'), 'Mid game');
+  assert.equal(categoryName('Laning'), 'Laning');
+  assert.equal(categoryName(''), 'Items');
+});
+
+test('one-off saves and bare copies are dropped; edited guides compete without favorites', () => {
+  const badges = new Map([[1, 70], [2, 70]]);
+  const ranked = rankBuilds(
+    [
+      build('save', 1, 0, 0, 1), // version 1, no favorites
+      build('copy', 1, 0, 0, 50, 999), // someone else's build, no favorites
+      build('guide', 2, 1, 0, 1900), // edited daily, favorites not yet counted
+      build('classic', 2, 300, 20000, 40), // famous but stale
+    ],
+    badges,
+    NOW
+  );
+  assert.deepEqual(ranked.map((r) => r.build.hero_build.hero_build_id), ['guide', 'classic']);
 });
