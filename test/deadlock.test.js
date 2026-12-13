@@ -1,0 +1,262 @@
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { ChannelType, Collection } from 'discord.js';
+import { getDb } from '../src/db/database.js';
+import { parseAccountId, toSteam64 } from '../src/deadlock/api.js';
+import {
+  isWin,
+  summarize,
+  entriesSince,
+  groupMatches,
+  boardEmbed,
+  rankName,
+  souls,
+  clock,
+} from '../src/deadlock/format.js';
+import {
+  trackPlayer,
+  getTracked,
+  listTracked,
+  openBoard,
+  matchesForBoard,
+  membersInGame,
+} from '../src/deadlock/store.js';
+import { updateBoard } from '../src/deadlock/tracker.js';
+import { freshDb, seedGame, MINUTE, HOUR } from './helpers.js';
+
+beforeEach(() => freshDb());
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+/** A match-history entry as the API returns it. */
+function entry({ match, account = 1, hero = 13, won = true, k = 5, d = 2, a = 10, at = nowSec() - 3600, mode = 1 }) {
+  return {
+    account_id: account,
+    match_id: match,
+    hero_id: hero,
+    start_time: at,
+    game_mode: mode,
+    match_mode: 1,
+    player_team: 0,
+    match_result: won ? 0 : 1,
+    player_kills: k,
+    player_deaths: d,
+    player_assists: a,
+    net_worth: 30000,
+    last_hits: 150,
+    match_duration_s: 1800,
+  };
+}
+
+// ── identity parsing ─────────────────────────────────────────────────────
+
+test('account ids come out of every common Steam format', () => {
+  assert.equal(parseAccountId('311616544'), 311616544);
+  assert.equal(parseAccountId('76561198271882272'), 311616544);
+  assert.equal(parseAccountId('https://steamcommunity.com/profiles/76561198271882272/'), 311616544);
+  assert.equal(parseAccountId('[U:1:311616544]'), 311616544);
+  assert.equal(parseAccountId('https://statlocker.gg/profile/311616544'), 311616544);
+  assert.equal(parseAccountId('https://steamcommunity.com/id/greatgord/'), null);
+  assert.equal(parseAccountId('gourd'), null);
+  assert.equal(toSteam64(311616544), '76561198271882272');
+});
+
+// ── numbers ──────────────────────────────────────────────────────────────
+
+test('a win is the winning team matching the player team', () => {
+  assert.equal(isWin(entry({ match: 1, won: true })), true);
+  assert.equal(isWin(entry({ match: 1, won: false })), false);
+});
+
+test('summaries count record, heroes and the best standard game', () => {
+  const s = summarize([
+    entry({ match: 1, hero: 13, won: true, k: 10, a: 10 }),
+    entry({ match: 2, hero: 13, won: false, k: 1, a: 1 }),
+    entry({ match: 3, hero: 7, won: true, k: 2, a: 3 }),
+    entry({ match: 4, hero: 7, won: true, k: 50, a: 50, mode: 4 }), // Street Brawl: never "best"
+  ]);
+  assert.equal(s.games, 4);
+  assert.equal(s.wins, 3);
+  assert.equal(s.losses, 1);
+  assert.equal(s.brawl, 1);
+  assert.equal(s.best.match_id, 1);
+  assert.equal(summarize([entry({ match: 9, mode: 4 })]).best.match_id, 9, 'Brawl when nothing else');
+  assert.deepEqual(
+    s.heroes.map((h) => [h.heroId, h.games, h.wins]),
+    [[7, 2, 2], [13, 2, 1]]
+  );
+});
+
+test('period filtering uses match start time', () => {
+  const old = entry({ match: 1, at: nowSec() - 10 * 24 * 3600 });
+  const recent = entry({ match: 2 });
+  assert.deepEqual(entriesSince([old, recent], nowSec() - 7 * 24 * 3600), [recent]);
+});
+
+test('small formatters', () => {
+  assert.equal(souls(34120), '34.1k');
+  assert.equal(souls(30000), '30k');
+  assert.equal(souls(980), '980');
+  assert.equal(clock(1845), '30:45');
+  assert.equal(rankName(0), null);
+  assert.equal(rankName(73, [{ tier: 7, name: 'Ritualist' }]), 'Ritualist 3');
+});
+
+// ── board rendering ──────────────────────────────────────────────────────
+
+const row = (o) => ({
+  match_id: o.match, account_id: o.account, user_id: o.user ?? null, steam_name: o.name ?? null,
+  hero_id: 13, won: o.won ? 1 : 0, kills: 5, deaths: 2, assists: 10, net_worth: 30000,
+  last_hits: 1, duration_s: 1800, start_time: o.at ?? 1000, game_mode: 1, match_mode: 1,
+});
+
+test('a 3-stack win is one match and one win; opposite teams are a split', () => {
+  const matches = groupMatches([
+    row({ match: 1, account: 1, won: true }),
+    row({ match: 1, account: 2, won: true }),
+    row({ match: 1, account: 3, won: true }),
+    row({ match: 2, account: 1, won: true, at: 2000 }),
+    row({ match: 2, account: 2, won: false, at: 2000 }),
+  ]);
+  assert.equal(matches.length, 2);
+  assert.equal(matches[0].result, 'win');
+  assert.equal(matches[0].players.length, 3);
+  assert.equal(matches[1].result, 'split');
+
+  const embed = boardEmbed({
+    inGame: [{ name: 'Gord', startedAt: Date.now() }],
+    matches,
+    heroName: () => 'Haze',
+    playerName: (r) => `P${r.account_id}`,
+    openedAt: Date.now(),
+    closed: false,
+  });
+  assert.match(embed.description, /In game now/);
+  assert.match(embed.description, /Gord/);
+  assert.match(embed.description, /P2: \*\*Haze\*\* 5\/2\/10 · 30k souls \(lost\)/);
+  assert.equal(embed.fields[0].value, '1W – 0L');
+  // Newest match is listed first.
+  assert.ok(embed.description.indexOf('Both sides') < embed.description.indexOf('**Win**'));
+});
+
+// ── tracker flow ─────────────────────────────────────────────────────────
+
+let realFetch;
+let histories;
+afterEach(() => {
+  if (realFetch) globalThis.fetch = realFetch;
+});
+
+/** Serve match history from `histories[accountId]`, hero assets as empty. */
+function stubApi() {
+  realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    const m = u.pathname.match(/\/v1\/players\/(\d+)\/match-history/);
+    const body = m ? histories[m[1]] || [] : [];
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+}
+
+function fakeGuild() {
+  const sent = [];
+  const messages = new Map();
+  const channel = {
+    id: 'chan',
+    name: 'bot-room',
+    type: ChannelType.GuildText,
+    async send(payload) {
+      const msg = {
+        id: `msg${sent.length + 1}`,
+        payload,
+        async edit(p) { msg.payload = p; msg.edits = (msg.edits || 0) + 1; },
+        async delete() { messages.delete(msg.id); msg.deleted = true; },
+      };
+      sent.push(msg);
+      messages.set(msg.id, msg);
+      return msg;
+    },
+    messages: {
+      async fetch(id) {
+        if (!messages.has(id)) throw new Error('Unknown Message');
+        return messages.get(id);
+      },
+    },
+  };
+  const guild = {
+    id: 'guild',
+    channels: { cache: new Collection([[channel.id, channel]]) },
+    members: { cache: new Collection() },
+  };
+  return { guild, sent };
+}
+
+const desc = (msg) => msg.payload.embeds[0].toJSON().description;
+
+test('first poll sets a baseline; later matches land on one live board', async () => {
+  stubApi();
+  const { guild, sent } = fakeGuild();
+  trackPlayer({ accountId: 1, userId: 'gord', steamName: 'gourd', addedBy: 'test' });
+  trackPlayer({ accountId: 2, steamName: 'Botryx', addedBy: 'test' });
+  histories = { 1: [entry({ match: 100, account: 1 })], 2: [entry({ match: 100, account: 2 })] };
+
+  // Nobody playing, nothing new: baseline only, no post.
+  await updateBoard(guild);
+  assert.equal(getTracked(1).last_match_id, 100);
+  assert.equal(sent.length, 0);
+  assert.equal(openBoard(), null);
+
+  // Gord launches the game: the board appears with them in game.
+  seedGame({ user: 'gord', game: 'Deadlock', started: Date.now() - 5 * MINUTE });
+  assert.equal(membersInGame().length, 1);
+  await updateBoard(guild);
+  assert.equal(sent.length, 1);
+  assert.match(desc(sent[0]), /In game now/);
+
+  // A party match finishes for both; force both polls due.
+  histories[1].unshift(entry({ match: 101, account: 1, won: true }));
+  histories[2].unshift(entry({ match: 101, account: 2, won: true }));
+  getDb().prepare('UPDATE deadlock_players SET last_polled_at = 0').run();
+  await updateBoard(guild);
+  assert.equal(sent.length, 1, 'edits the same message rather than posting again');
+  const board = openBoard();
+  assert.equal(matchesForBoard(board.id).length, 2);
+  assert.match(desc(sent[0]), /Botryx/);
+  assert.equal(sent[0].payload.embeds[0].toJSON().fields[0].value, '1W – 0L');
+});
+
+test('backlog that ended long ago is not reported', async () => {
+  stubApi();
+  const { guild, sent } = fakeGuild();
+  trackPlayer({ accountId: 1, steamName: 'gourd', addedBy: 'test' });
+  getDb().prepare('UPDATE deadlock_players SET last_match_id = 50').run();
+  histories = { 1: [entry({ match: 60, account: 1, at: nowSec() - 2 * 24 * 3600 })] };
+  await updateBoard(guild);
+  assert.equal(sent.length, 0);
+  assert.equal(getTracked(1).last_match_id, 60, 'still moves the baseline past it');
+});
+
+test('an idle board closes; an empty one is deleted', async () => {
+  stubApi();
+  const { guild, sent } = fakeGuild();
+  histories = {};
+  seedGame({ user: 'gord', game: 'Deadlock', started: Date.now() - HOUR, ended: Date.now() - HOUR / 2 });
+  getDb().prepare("UPDATE game_sessions SET ended_at = NULL").run();
+  await updateBoard(guild);
+  assert.equal(sent.length, 1);
+
+  // They quit an hour ago and no matches ever landed.
+  getDb().prepare('UPDATE game_sessions SET ended_at = ?').run(Date.now() - HOUR);
+  getDb().prepare('UPDATE deadlock_boards SET active_at = ?').run(Date.now() - HOUR);
+  await updateBoard(guild);
+  assert.equal(openBoard(), null);
+  assert.equal(sent[0].deleted, true);
+});
+
+test('tracking twice updates instead of duplicating', () => {
+  assert.equal(trackPlayer({ accountId: 5, steamName: 'a', addedBy: 't' }), true);
+  assert.equal(trackPlayer({ accountId: 5, userId: 'u', addedBy: 't' }), false);
+  assert.equal(listTracked().length, 1);
+  assert.equal(getTracked(5).user_id, 'u');
+  assert.equal(getTracked(5).steam_name, 'a');
+});

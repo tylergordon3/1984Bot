@@ -118,6 +118,17 @@ export const config = {
   // run, so switching this on never dumps years of history into the channel.
   milestonesEnabled: process.env.MILESTONES_ENABLED !== 'false',
   milestoneChannel: channelName('MILESTONE_CHANNEL', process.env.DIGEST_CHANNEL || 'gord-bot'),
+  // Deadlock tracker: a live board per play session (who's in game, each
+  // tracked player's finished matches as they land), plus /deadlock stats and
+  // builds. Data from the community API at deadlock-api.com (no key needed).
+  deadlockEnabled: process.env.DEADLOCK_ENABLED !== 'false',
+  deadlockChannel: channelName('DEADLOCK_CHANNEL', 'gord-bot'),
+  // Steam accounts to track from first boot, comma-separated SteamID3s or
+  // SteamID64s. Seeded once each; /deadlock track and untrack manage the rest.
+  deadlockSeedAccounts: (process.env.DEADLOCK_TRACK || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
   databasePath: process.env.DATABASE_PATH || './data/1984bot.sqlite',
   logLevel: process.env.LOG_LEVEL || 'info',
   ytdlpPath: process.env.YTDLP_PATH || 'yt-dlp',

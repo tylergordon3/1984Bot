@@ -203,6 +203,52 @@ CREATE TABLE IF NOT EXISTS milestones_awarded (
   awarded_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_milestone_time ON milestones_awarded (awarded_at);
+
+-- Deadlock: Steam accounts being tracked (SteamID3), optionally tied to a
+-- Discord member. last_match_id is the newest match already recorded, so a
+-- poll only picks up what is new; NULL until the first poll sets a baseline.
+CREATE TABLE IF NOT EXISTS deadlock_players (
+  account_id     INTEGER PRIMARY KEY,
+  user_id        TEXT,
+  steam_name     TEXT,
+  added_by       TEXT NOT NULL,
+  added_at       INTEGER NOT NULL,
+  last_match_id  INTEGER,
+  last_polled_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_deadlock_user ON deadlock_players (user_id);
+
+-- One live board message per play session, edited as things happen.
+CREATE TABLE IF NOT EXISTS deadlock_boards (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_id  TEXT NOT NULL,
+  message_id  TEXT,
+  opened_at   INTEGER NOT NULL,
+  active_at   INTEGER NOT NULL,   -- last time anyone was in game or a match landed
+  closed_at   INTEGER
+);
+
+-- A tracked player's finished match (one row per player per match).
+-- start_time is unix seconds, as the API gives it.
+CREATE TABLE IF NOT EXISTS deadlock_matches (
+  match_id    INTEGER NOT NULL,
+  account_id  INTEGER NOT NULL,
+  board_id    INTEGER,
+  hero_id     INTEGER NOT NULL,
+  won         INTEGER NOT NULL,
+  kills       INTEGER NOT NULL,
+  deaths      INTEGER NOT NULL,
+  assists     INTEGER NOT NULL,
+  net_worth   INTEGER NOT NULL,
+  last_hits   INTEGER NOT NULL,
+  duration_s  INTEGER NOT NULL,
+  start_time  INTEGER NOT NULL,
+  game_mode   INTEGER NOT NULL,
+  match_mode  INTEGER NOT NULL,
+  recorded_at INTEGER NOT NULL,
+  PRIMARY KEY (match_id, account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_deadlock_match_board ON deadlock_matches (board_id);
 `;
 
 let db;

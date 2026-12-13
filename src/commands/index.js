@@ -9,6 +9,7 @@ import digest from './digest.js';
 import reactions from './reactions.js';
 import streaks from './streaks.js';
 import smite from './smite.js';
+import deadlock from './deadlock.js';
 
 // /smite is registered only while the utility is switched on; deploying
 // commands with it off removes it from the server's command list.
@@ -22,6 +23,7 @@ const all = [
   ...reactions,
   ...streaks,
   ...(config.smiteEnabled ? smite : []),
+  ...(config.deadlockEnabled ? deadlock : []),
 ];
 
 /** Collection keyed by command name, for dispatch at runtime. */

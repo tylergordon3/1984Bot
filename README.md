@@ -58,6 +58,18 @@ Spotify-links-resolved-to-YouTube) and quietly keeps a dossier on everyone:
   automatically) and `/weather subscribe` to be pinged; `/weather map` shows
   everything in effect right now — watches included, whatever the ping settings
   are — and `/weather list` shows who's watching what.
+- **Deadlock tracker**: when anyone starts Deadlock, a live board appears in
+  `DEADLOCK_CHANNEL`. It shows who is in game, then each tracked player's
+  matches as they land (hero, result, K/D/A, souls, with party games grouped
+  into one entry) and a running record. The bot edits that one message all
+  session and closes it after 45 quiet minutes; a session with no tracked
+  matches is removed instead. Results usually appear a few minutes after a
+  match ends. `/deadlock track <Steam URL> [@member]` adds an account;
+  `/deadlock stats` gives a player's record, K/D/A, heroes and rank for a
+  period; `/deadlock group` ranks everyone tracked; `/deadlock builds <hero>`
+  lists the top community builds with the #1 build's items. Data comes from
+  [deadlock-api.com](https://deadlock-api.com); no key needed.
+  `DEADLOCK_ENABLED=false` switches it off.
 - **SMITE 2 watch** — when a member starts playing SMITE 2, posts a stat card
   (rank + MMR, ranked win rate and record, recent form, top gods) built from
   their linked [smite2.live](https://smite2.live) profile, plus their

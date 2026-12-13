@@ -1,0 +1,420 @@
+import { EmbedBuilder, SlashCommandBuilder } from 'discord.js';
+import { displayName, rememberUser } from '../db/database.js';
+import { addPeriodOption, getWindow, medal, formatDuration } from './_shared.js';
+import {
+  resolveAccount,
+  parseAccountId,
+  matchHistory,
+  playerRank,
+  searchBuilds,
+  heroes,
+  heroMap,
+  itemNames,
+  rankTiers,
+} from '../deadlock/api.js';
+import { trackPlayer, untrackPlayer, getTracked, listTracked, trackedForUser } from '../deadlock/store.js';
+import {
+  DEADLOCK_COLOR,
+  summarize,
+  entriesSince,
+  winRate,
+  kdaRatio,
+  souls,
+  rankName,
+  modeLabel,
+} from '../deadlock/format.js';
+
+const profileUrl = (accountId) => `https://statlocker.gg/profile/${accountId}`;
+
+const deadlock = {
+  data: new SlashCommandBuilder()
+    .setName('deadlock')
+    .setDescription('Deadlock match tracking, stats and builds')
+    .addSubcommand((sub) =>
+      sub
+        .setName('track')
+        .setDescription('Track a Steam account: its matches go on the live board')
+        .addStringOption((o) =>
+          o
+            .setName('profile')
+            .setDescription('Steam profile URL, SteamID, or Steam name')
+            .setRequired(true)
+        )
+        .addUserOption((o) =>
+          o.setName('user').setDescription('The Discord member this account belongs to')
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('untrack')
+        .setDescription('Stop tracking an account')
+        .addStringOption((o) =>
+          o
+            .setName('profile')
+            .setDescription('Steam name, profile URL or SteamID of a tracked account')
+            .setRequired(true)
+        )
+    )
+    .addSubcommand((sub) => sub.setName('list').setDescription('Show every tracked account'))
+    .addSubcommand((sub) =>
+      addPeriodOption(
+        sub
+          .setName('stats')
+          .setDescription("A player's record, K/D/A, heroes and rank")
+          .addUserOption((o) => o.setName('user').setDescription('Whose stats (defaults to you)'))
+          .addStringOption((o) =>
+            o.setName('player').setDescription('Or any Steam profile URL, SteamID or name')
+          )
+      )
+    )
+    .addSubcommand((sub) =>
+      addPeriodOption(
+        sub.setName('group').setDescription('Every tracked player side by side')
+      )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('builds')
+        .setDescription('Most popular community builds for a hero')
+        .addStringOption((o) =>
+          o.setName('hero').setDescription('Hero').setRequired(true).setAutocomplete(true)
+        )
+        .addStringOption((o) => o.setName('search').setDescription('Words in the build name'))
+        .addStringOption((o) =>
+          o
+            .setName('sort')
+            .setDescription('Ranking (default: popular this week)')
+            .addChoices(
+              { name: 'Popular this week', value: 'weekly_favorites' },
+              { name: 'Most favorited ever', value: 'favorites' },
+              { name: 'Recently updated', value: 'updated_at' }
+            )
+        )
+    ),
+
+  async autocomplete(interaction) {
+    const typed = interaction.options.getFocused().toLowerCase();
+    const list = await heroes().catch(() => []);
+    await interaction.respond(
+      list
+        .filter((h) => h.name.toLowerCase().includes(typed))
+        .slice(0, 25)
+        .map((h) => ({ name: h.name, value: String(h.id) }))
+    );
+  },
+
+  async execute(interaction) {
+    const sub = interaction.options.getSubcommand();
+    if (sub === 'track') return execTrack(interaction);
+    if (sub === 'untrack') return execUntrack(interaction);
+    if (sub === 'list') return execList(interaction);
+    if (sub === 'stats') return execStats(interaction);
+    if (sub === 'group') return execGroup(interaction);
+    return execBuilds(interaction);
+  },
+};
+
+// ── track / untrack / list ───────────────────────────────────────────────
+
+async function execTrack(interaction) {
+  await interaction.deferReply();
+  const query = interaction.options.getString('profile').trim();
+  const user = interaction.options.getUser('user');
+  const account = await resolveAccount(query).catch(() => null);
+  if (!account) {
+    return interaction.editReply(
+      `Couldn't find a Deadlock player for **${query}**. A Steam profile URL or SteamID always works.`
+    );
+  }
+  if (user) rememberUser(user.id, user.username);
+  const isNew = trackPlayer({
+    accountId: account.accountId,
+    userId: user?.id || null,
+    steamName: account.name,
+    addedBy: interaction.user.id,
+  });
+  const who = account.name ? `**${account.name}**` : `account ${account.accountId}`;
+  const owner = user ? ` (<@${user.id}>)` : '';
+  return interaction.editReply({
+    content: isNew
+      ? `👁️ Now tracking ${who}${owner}. Their matches will appear on the live board.`
+      : `👁️ ${who}${owner} was already tracked; details updated.`,
+    allowedMentions: { parse: [] },
+  });
+}
+
+/** A tracked row matching an id, URL or (case-insensitive) Steam name. */
+function findTracked(query) {
+  const id = parseAccountId(query);
+  if (id) return getTracked(id);
+  const q = query.toLowerCase();
+  return listTracked().find((p) => p.steam_name?.toLowerCase() === q) || null;
+}
+
+async function execUntrack(interaction) {
+  const query = interaction.options.getString('profile').trim();
+  const row = findTracked(query);
+  if (!row || !untrackPlayer(row.account_id)) {
+    return interaction.reply({ content: `Nobody tracked matches **${query}**.`, ephemeral: true });
+  }
+  return interaction.reply(`🗑️ Stopped tracking **${row.steam_name || row.account_id}**.`);
+}
+
+async function execList(interaction) {
+  const rows = listTracked();
+  const embed = new EmbedBuilder().setColor(DEADLOCK_COLOR).setTitle('🔫 Tracked Deadlock players');
+  embed.setDescription(
+    rows.length
+      ? rows
+          .map(
+            (p) =>
+              `[${p.steam_name || p.account_id}](${profileUrl(p.account_id)})` +
+              (p.user_id ? ` · <@${p.user_id}>` : '')
+          )
+          .join('\n')
+          .slice(0, 4000)
+      : '_Nobody yet. `/deadlock track` a Steam profile._'
+  );
+  return interaction.reply({ embeds: [embed], allowedMentions: { parse: [] } });
+}
+
+// ── stats ────────────────────────────────────────────────────────────────
+
+/** Which accounts a stats request is about: { accounts: [id], name } or null. */
+async function statsTarget(interaction) {
+  const player = interaction.options.getString('player')?.trim();
+  if (player) {
+    const account = await resolveAccount(player).catch(() => null);
+    return account && { accounts: [account.accountId], name: account.name || player };
+  }
+  const user = interaction.options.getUser('user') || interaction.user;
+  const rows = trackedForUser(user.id);
+  if (rows.length === 0) return { accounts: [], name: null, user };
+  const member = await interaction.guild?.members.fetch(user.id).catch(() => null);
+  return {
+    accounts: rows.map((r) => r.account_id),
+    name: member?.displayName || displayName(user.id),
+    user,
+  };
+}
+
+async function execStats(interaction) {
+  await interaction.deferReply();
+  const target = await statsTarget(interaction);
+  if (!target) {
+    return interaction.editReply("Couldn't find that player. A Steam profile URL or SteamID always works.");
+  }
+  if (target.accounts.length === 0) {
+    const self = target.user.id === interaction.user.id;
+    return interaction.editReply(
+      `${self ? "You don't" : `<@${target.user.id}> doesn't`} have a Steam account linked. ` +
+        '`/deadlock track profile:<Steam URL> user:@them` links one, or use `player:` for a one-off lookup.'
+    );
+  }
+
+  const window = getWindow(interaction);
+  const sinceSec = Math.floor(window.since / 1000);
+  const [histories, rank, tiers, heroInfo] = await Promise.all([
+    Promise.all(target.accounts.map((id) => matchHistory(id))),
+    playerRank(target.accounts[0]).catch(() => null),
+    rankTiers().catch(() => []),
+    heroMap().catch(() => new Map()),
+  ]).catch((err) => [null, err]);
+  if (!histories) {
+    return interaction.editReply('The Deadlock API is not answering right now. Try again in a bit.');
+  }
+
+  const entries = entriesSince(histories.flat(), sinceSec);
+  const s = summarize(entries);
+  const heroName = (id) => heroInfo.get(id)?.name || `Hero ${id}`;
+  const label = window.label.charAt(0).toUpperCase() + window.label.slice(1);
+  const embed = new EmbedBuilder()
+    .setColor(DEADLOCK_COLOR)
+    .setTitle(`🔫 ${target.name}: Deadlock`)
+    .setURL(profileUrl(target.accounts[0]))
+    .setAuthor({ name: `📅 ${window.range === 'all time' ? 'All time' : `${label} · ${window.range}`}` })
+    .setFooter({ text: 'Data: deadlock-api.com · recent matches can take a few minutes to appear' });
+
+  const rankText = rank?.badge ? rankName(rank.badge, tiers) : null;
+  if (s.games === 0) {
+    embed.setDescription(`_No matches in this period._${rankText ? `\nRank: **${rankText}**` : ''}`);
+    return interaction.editReply({ embeds: [embed] });
+  }
+
+  const avg = (n) => (n / s.games).toFixed(1);
+  const top = s.heroes[0] && heroInfo.get(s.heroes[0].heroId);
+  if (top?.image) embed.setThumbnail(top.image);
+  embed.setDescription(
+    `**${s.games}** matches${s.brawl ? ` (${s.brawl} Street Brawl)` : ''} · ` +
+      `${formatDuration(s.seconds * 1000)} played`
+  );
+  embed.addFields(
+    { name: 'Record', value: `${s.wins}W – ${s.losses}L (${winRate(s.wins, s.games)})`, inline: true },
+    {
+      name: 'Avg K/D/A',
+      value: `${avg(s.kills)} / ${avg(s.deaths)} / ${avg(s.assists)} (KDA ${kdaRatio(s.kills, s.deaths, s.assists)})`,
+      inline: true,
+    },
+    { name: 'Avg souls', value: souls(Math.round(s.netWorth / s.games)), inline: true }
+  );
+  if (rankText) embed.addFields({ name: 'Rank', value: rankText, inline: true });
+  embed.addFields({
+    name: 'Heroes',
+    value: s.heroes
+      .slice(0, 5)
+      .map((h) => `**${heroName(h.heroId)}** · ${h.games} games · ${winRate(h.wins, h.games)} WR`)
+      .join('\n'),
+    inline: false,
+  });
+  if (s.best) {
+    const b = s.best;
+    embed.addFields({
+      name: 'Best game',
+      value:
+        `**${heroName(b.hero_id)}** ${b.player_kills}/${b.player_deaths}/${b.player_assists}` +
+        ` · ${souls(b.net_worth)} souls · ${b.match_result === b.player_team ? 'Win' : 'Loss'}` +
+        ` · ${modeLabel(b.game_mode, b.match_mode)} · <t:${b.start_time}:d>`,
+      inline: false,
+    });
+  }
+  return interaction.editReply({ embeds: [embed] });
+}
+
+// ── group ────────────────────────────────────────────────────────────────
+
+async function execGroup(interaction) {
+  await interaction.deferReply();
+  const tracked = listTracked();
+  if (tracked.length === 0) {
+    return interaction.editReply('Nobody is tracked yet. `/deadlock track` a Steam profile.');
+  }
+  const window = getWindow(interaction);
+  const sinceSec = Math.floor(window.since / 1000);
+  const heroInfo = await heroMap().catch(() => new Map());
+
+  // One row per person: a member's accounts merge, unlinked accounts stand alone.
+  const people = new Map();
+  for (const p of tracked) {
+    const key = p.user_id || `acct:${p.account_id}`;
+    const person = people.get(key) || {
+      name: p.user_id ? displayName(p.user_id) : p.steam_name || String(p.account_id),
+      entries: [],
+    };
+    try {
+      person.entries.push(...entriesSince(await matchHistory(p.account_id), sinceSec));
+    } catch {
+      person.failed = true;
+    }
+    people.set(key, person);
+  }
+
+  const rows = [...people.values()]
+    .map((p) => ({ ...p, s: summarize(p.entries) }))
+    .filter((p) => p.s.games > 0)
+    .sort((a, b) => b.s.games - a.s.games || b.s.wins - a.s.wins);
+
+  const label = window.label.charAt(0).toUpperCase() + window.label.slice(1);
+  const embed = new EmbedBuilder()
+    .setColor(DEADLOCK_COLOR)
+    .setTitle('🔫 Deadlock: the group')
+    .setAuthor({ name: `📅 ${window.range === 'all time' ? 'All time' : `${label} · ${window.range}`}` })
+    .setFooter({ text: 'Data: deadlock-api.com' });
+  if (rows.length === 0) {
+    embed.setDescription('_No tracked matches in this period._');
+    return interaction.editReply({ embeds: [embed] });
+  }
+  embed.setDescription(
+    rows
+      .map((p, i) => {
+        const s = p.s;
+        const fav = s.heroes[0] && (heroInfo.get(s.heroes[0].heroId)?.name || '');
+        return (
+          `${medal(i)} **${p.name}**: ${s.games} games · ${s.wins}W–${s.losses}L ` +
+          `(${winRate(s.wins, s.games)}) · KDA ${kdaRatio(s.kills, s.deaths, s.assists)}` +
+          (fav ? ` · mostly ${fav}` : '')
+        );
+      })
+      .join('\n')
+      .slice(0, 4000)
+  );
+
+  const all = rows.flatMap((p) => p.entries.map((e) => ({ ...e, who: p.name })));
+  const best = summarize(all).best;
+  if (best) {
+    embed.addFields({
+      name: 'Game of the period',
+      value:
+        `**${best.who}** on ${heroInfo.get(best.hero_id)?.name || 'a hero'}: ` +
+        `${best.player_kills}/${best.player_deaths}/${best.player_assists}, ${souls(best.net_worth)} souls` +
+        ` (${best.match_result === best.player_team ? 'won' : 'lost'}) · <t:${best.start_time}:d>`,
+    });
+  }
+  return interaction.editReply({ embeds: [embed] });
+}
+
+// ── builds ───────────────────────────────────────────────────────────────
+
+async function execBuilds(interaction) {
+  await interaction.deferReply();
+  const heroInput = interaction.options.getString('hero').trim();
+  const list = await heroes().catch(() => []);
+  const hero =
+    list.find((h) => String(h.id) === heroInput) ||
+    list.find((h) => h.name.toLowerCase() === heroInput.toLowerCase()) ||
+    list.find((h) => h.name.toLowerCase().includes(heroInput.toLowerCase()));
+  if (!hero) return interaction.editReply(`No hero called **${heroInput}**.`);
+
+  const sortBy = interaction.options.getString('sort') || 'weekly_favorites';
+  const search = interaction.options.getString('search')?.trim() || undefined;
+  const [builds, items] = await Promise.all([
+    searchBuilds({ heroId: hero.id, search, sortBy, limit: 5 }),
+    itemNames().catch(() => new Map()),
+  ]).catch(() => [null]);
+  if (!builds) return interaction.editReply('The Deadlock API is not answering right now. Try again in a bit.');
+  if (builds.length === 0) {
+    return interaction.editReply(`No builds for **${hero.name}**${search ? ` matching "${search}"` : ''}.`);
+  }
+
+  const sortLabel = {
+    weekly_favorites: 'popular this week',
+    favorites: 'most favorited ever',
+    updated_at: 'recently updated',
+  }[sortBy];
+  const embed = new EmbedBuilder()
+    .setColor(DEADLOCK_COLOR)
+    .setTitle(`🛠️ ${hero.name} builds: ${sortLabel}`)
+    .setFooter({ text: 'Data: deadlock-api.com' });
+  if (hero.image) embed.setThumbnail(hero.image);
+
+  builds.forEach((b, i) => {
+    const hb = b.hero_build;
+    const favs = b.num_weekly_favorites ?? b.num_favorites;
+    embed.addFields({
+      name: `${i + 1}. ${hb.name || 'Untitled'}`.slice(0, 256),
+      value:
+        `ID \`${hb.hero_build_id}\`` +
+        (favs != null ? ` · ★ ${favs.toLocaleString()}${b.num_weekly_favorites != null ? ' this week' : ''}` : '') +
+        ` · updated <t:${hb.last_updated_timestamp}:R>`,
+    });
+  });
+
+  // Item list for the top build, one line per category.
+  const top = builds[0].hero_build;
+  const lines = (top.details?.mod_categories || [])
+    .map((c) => {
+      const names = c.mods.map((m) => items.get(m.ability_id)).filter(Boolean);
+      return names.length ? `**${c.name || 'Items'}**: ${names.join(', ')}` : null;
+    })
+    .filter(Boolean);
+  if (lines.length) {
+    let value = '';
+    for (const line of lines) {
+      if ((value + line).length > 1000) break;
+      value += `${line}\n`;
+    }
+    embed.addFields({ name: `Items in #1`, value: value.trim() });
+  }
+  return interaction.editReply({ embeds: [embed] });
+}
+
+export default [deadlock];

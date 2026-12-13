@@ -27,6 +27,7 @@ import { destroyAllPlayers } from './music/player.js';
 import { startWeatherWatcher } from './weather/alerts.js';
 import { handleSmitePresence, seedSmiteSessions } from './smite/watcher.js';
 import { startSmiteReporter } from './smite/reports.js';
+import { startDeadlockTracker, handleDeadlockPresence } from './deadlock/tracker.js';
 import { startDigestScheduler } from './digest/scheduler.js';
 import { startMilestoneWatcher } from './milestones/watcher.js';
 
@@ -75,6 +76,7 @@ client.once(Events.ClientReady, async (c) => {
   if (config.digestEnabled) stopHeartbeats.push(startDigestScheduler(client));
   if (config.milestonesEnabled) stopHeartbeats.push(startMilestoneWatcher(client));
   if (config.smiteEnabled) stopHeartbeats.push(startSmiteReporter(client));
+  if (config.deadlockEnabled) stopHeartbeats.push(startDeadlockTracker(client));
   await catchUpMessages(guild).catch((err) => logger.warn(`Message catch-up failed: ${err.message}`));
   logger.info('1984Bot is watching. 👁️');
 });
@@ -126,6 +128,7 @@ client.on(Events.PresenceUpdate, (oldPresence, newPresence) => {
   try {
     handlePresenceUpdate(oldPresence, newPresence);
     if (config.smiteEnabled) handleSmitePresence(oldPresence, newPresence);
+    if (config.deadlockEnabled) handleDeadlockPresence(oldPresence, newPresence);
   } catch (err) {
     logger.error('presenceUpdate error:', err);
   }
